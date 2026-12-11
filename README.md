@@ -131,7 +131,8 @@ uv sync --group bench --group dev
 curl -O https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-08.zip
 unzip BTCUSDT-1m-2026-08.zip -d bench/datasets/
 
-uv run python -m bench.compare_gzip   # the table above
+uv run python -m bench.compare_gzip   # size table above
+uv run python -m bench.compare_ops    # CPU / memory / decode table above
 uv run pytest                         # data-dependent tests skip if CSV absent
 ```
 
