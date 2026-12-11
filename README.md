@@ -4,9 +4,9 @@
 
 mincore is a small, dependency-light compressor for time-series rows. It stores every column independently, picks an encoder per column by actually trying them, and writes a self-describing container that decodes by tag. No Arrow, no pandas, no C — just `struct`, hand-rolled bit packing, and a registry.
 
-It compresses a month of 1-minute candles **1.72×** versus the naive binary layout; `gzip -9` gets **2.13×**. That gap is the interesting part, so I'm leading with it.
+It compresses a month of 1-minute candles **1.72×** versus the naive binary layout; `gzip -9` gets **2.13×**.
 
-## The benchmark (honest version)
+## The benchmark
 
 Data: Binance spot klines, `BTCUSDT` 1m, 2026-08 — **44,640 rows**, 6 numeric columns.
 Baseline: 6 fields × 8 bytes = 48 B/row = **2,142,720 bytes** of naive little-endian binary.
@@ -37,11 +37,11 @@ Same month, same machine, median of 9 warm runs (times via `perf_counter`, memor
 
 **CPU cost.** Note first that gzip `-9` is a bad operating point: `-6` produces a marginally *smaller* file and compresses **2.6× faster**. Against that sane default, mincore's encode is ~2.3× slower and its decode is ~13× slower. Against raw `zlib` decompress by itself (18 ms) the decode gap is ~26×. Encode is roughly a wash only because gzip `-9` is needlessly expensive; at `-6` gzip wins outright.
 
-**Decompression speed is the real cost.** gzip turns 44k rows back into Python lists in 36 ms; mincore needs 472 ms, because every field is decoded bit-by-bit in interpreted code and every value becomes a Python object. For a storage format this matters more than the ratio — people read far more often than they write.
+**Decompression speed is the real cost.** gzip turns 44k rows back into Python lists in 36 ms; mincore needs 472 ms, because every field is decoded bit-by-bit in interpreted code and every value becomes a Python object.
 
-**Memory footprint.** mincore carries ~1.6× the encode heap and ~1.3× the decode heap of gzip-plus-unpack. The difference is representation: gzip moves packed 8-byte values plus a small, fixed zlib state, while mincore materializes a Python `int`/`float` object per cell (~28/24 bytes) with a list slot for each, so its peak grows ~3–4× faster per value before any codec work. The absolute numbers are modest at 44k rows; a million-row column is where it bites. (Measured as peak Python heap; zlib's C buffers add a few hundred KB and don't change the shape.)
+**Memory footprint.** mincore carries ~1.6× the encode heap and ~1.3× the decode heap of gzip-plus-unpack. The difference is representation: gzip moves packed 8-byte values plus a small, fixed zlib state, while mincore materializes a Python `int`/`float` object per cell (~28/24 bytes) with a list slot for each, so its peak grows ~3–4× faster per value before any codec work. The absolute numbers are modest at 44k rows; a million row column is where it bites. (Measured as peak Python heap; zlib's C buffers add a few hundred KB and don't change the shape.)
 
-**The honest caveat.** These gaps are mostly a *language* gap, not an algorithm gap: gzip is zlib in C; mincore is pure Python. A Rust/C core doing column-at-a-time, vectorized decode would move these numbers by an order of magnitude. So read this as "the cost of the current implementation," not a fundamental ceiling — and as the honest reason to use gzip today if speed is what you need. It is also why the next section is a *size* fix, not a speed fix.
+**The fine print.** These gaps are mostly a language gap, not an algorithm gap: gzip is zlib in C; mincore is pure Python. A Rust/C core doing column-at-a-time, vectorized decode would obviously move these numbers by an order of magnitude. So read this as "the cost of the current implementation," not a fundamental ceiling, and as the honest reason to use gzip today if speed is what you need. It is also why the next section is a size fix, not a speed fix.
 
 ## Trade-offs & Failure Modes
 
@@ -56,16 +56,16 @@ Same data, split by column. "mincore" is the payload from whichever encoder the 
 | `close` | Gorilla XOR | 5.95 | **2.91** |
 | `volume` (×1e8 → int) | delta-of-delta | 4.55 | 4.56 |
 
-The delta encoder and the column layout are real wins. Gorilla on prices is the mistake. The rest of this section is the honest ledger — including how the format can *fail*, which matters more than the ratios.
+The delta encoder and the column layout are real wins. Gorilla on prices is the mistake. The rest of this section is the honest ledger, including how the format can fail, which matters more than the ratios.
 
 **Wins**
-- **Delta-of-delta on regular time.** 0.88 B/value vs 3.71 for gzip — roughly 4×, because a 1-minute series has an almost-constant second difference.
-- **Column layout helps any compressor.** Per-column gzip sums to 867,761 bytes vs 1,003,982 for interleaved rows — ~14% before a single custom encoder is written.
-- **Lossless and self-describing.** The encoding tag is stored per column, decode dispatches through the registry, and the full month round-trips exactly (NaN bit patterns included). Adding an encoder doesn't break old files.
+- **Delta-of-delta on regular time.** 0.88 B/value vs 3.71 for gzip — roughly 4×, because a 1-minute series has an almost constant second difference.
+- **Column layout helps any compressor.** Per column gzip sums to 867,761 bytes vs 1,003,982 for interleaved rows — ~14% before a single custom encoder is written.
+- **Lossless and self-describing.** The encoding tag is stored per column, decode dispatches through the registry, and the full month round trips exactly (NaN bit patterns included). Adding an encoder doesn't break old files.
 - **No heavy dependencies.** Stdlib only, a few hundred lines, and the container is inspectable by hand.
 
 **Losses**
-- **Gorilla XOR on the price columns.** 5.3–6.0 B/value vs gzip's 2.7–2.9. XOR is built for stable bit patterns; tick-quantized doubles are not stable. (See the lessons below.)
+- **Gorilla XOR on the price columns.** 5.3–6.0 B/value vs gzip's 2.7–2.9. XOR is built for stable bit patterns; tick quantized doubles are not stable. (See the lessons below.)
 - **No entropy stage.** A good part of gzip's float edge is Huffman over the residual bytes; mincore stops at the transform.
 - **Bottom line.** 1.72× vs 2.13× — about 24% larger, and the four float columns are the entire deficit.
 
@@ -85,7 +85,7 @@ The delta encoder and the column layout are real wins. Gorilla on prices is the 
 The second difference of a 1-minute series is 0 nearly everywhere. My encoder spends 6 bits on a width prefix plus ~1–2 bits of payload and lands at 0.88 B/value. `gzip`, which only sees absolute microsecond integers, manages 3.71 — a **4× win** for a transform over a general-purpose compressor, on data that is genuinely arithmetic. The same trick on `volume` barely ties (4.55 vs 4.56) because volume actually moves. Delta encoding pays off only when the residual is small; it is not magic.
 
 **2. Column layout is a measurable win — even for gzip.**
-If I `gzip` each column separately and sum the results, I get **867,761 bytes** (19.4 B/row) versus **1,003,982** for whole interleaved rows. Grouping same-typed, same-magnitude values improves locality for *any* compressor, not just mine. So the columnar premise is sound. mincore's loss is not "columnar was wrong" — it's that one columnar encoder is matched to the wrong data.
+If I `gzip` each column separately and sum the results, I get **867,761 bytes** (19.4 B/row) versus **1,003,982** for whole interleaved rows. Grouping same typed, same magnitude values improves locality for *any* compressor, not just mine. So the columnar premise is sound. mincore's loss is not "columnar was wrong" rather, it's that one columnar encoder is matched to the wrong data.
 
 **3. Gorilla XOR is for stable bit patterns, not fixed-point prices.**
 The Gorilla paper targets slowly varying metrics where consecutive doubles share exponent and high mantissa bits, so the XOR is mostly zeros and the leading/trailing-zero window gets reused. Binance prices are ~5 significant figures stored as doubles at tick granularity: a one-tick move flips low mantissa bits, the XOR is wide, and the previous window almost never fits. Result: 5.3–6.0 B/value. gzip gets 2.7–2.9 on the exact same floats because it exploits byte-level structure that XOR scrambles. **A transform doesn't create compressibility; it exposes it.** Match it to the structure or it fights you.
