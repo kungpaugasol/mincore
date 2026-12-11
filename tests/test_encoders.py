@@ -1,10 +1,17 @@
-import random
 import math
+import random
 
-from mincore.encoders import encode_varint, decode_varint
-from mincore.encoders import encode_dod, decode_dod
-from mincore.encoders import encode_gorilla, decode_gorilla
-from mincore.encoders import encode_dict, decode_dict
+from mincore.encoders import (
+    decode_dict,
+    decode_dod,
+    decode_gorilla,
+    decode_varint,
+    encode_dict,
+    encode_dod,
+    encode_gorilla,
+    encode_varint,
+)
+
 
 def test_varint_roundtrip_small():
     values = [0, 1, -1, 2, -2, 127, 128, -128, -129]
@@ -100,7 +107,10 @@ def test_gorilla_nan_safe():
     dec = decode_gorilla(encode_gorilla(values), len(values))
     # NaN != NaN in Python, so compare bit patterns via struct
     import struct
-    as_bits = lambda xs: [struct.pack("<d", x) for x in xs]
+
+    def as_bits(xs):
+        return [struct.pack("<d", x) for x in xs]
+
     assert as_bits(dec) == as_bits(values)
 
 def test_gorilla_on_real_btcusdt():

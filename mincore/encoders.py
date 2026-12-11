@@ -13,8 +13,22 @@ knows about any other encoder. No encoder knows about the container format.
 from __future__ import annotations
 
 import struct
-import math
+
 from mincore.bitio import BitReader, BitWriter
+
+# ---------------------------------------------------------------------------
+# zigzag: map any signed Python int to an unsigned one so small magnitudes
+# stay small. The naive `(v << 1) ^ (v >> 63)` form only works for values that
+# fit a signed 64-bit word; this pair is correct for arbitrary precision, which
+# is what encode_varint promises (see tests/test_pbt_encoders.py).
+# ---------------------------------------------------------------------------
+
+def _zigzag(v: int) -> int:
+    return (v << 1) if v >= 0 else ((-v << 1) - 1)
+
+
+def _unzigzag(z: int) -> int:
+    return (z >> 1) if not (z & 1) else -((z >> 1) + 1)
 
 
 # ---------------------------------------------------------------------------
@@ -25,7 +39,7 @@ def encode_varint(values: list[int]) -> bytes:
     out = bytearray()
     for v in values:
         # zigzag: map signed ints to unsigned so small magnitudes stay small
-        z = (v << 1) ^ (v >> 63) if v < 0 else (v << 1)
+        z = _zigzag(v)
         while True:
             b = z & 0x7F
             z >>= 7
@@ -44,14 +58,15 @@ def decode_varint(data: bytes, count: int) -> list[int]:
         shift = 0
         z = 0
         while True:
+            if i >= len(data):
+                raise ValueError("truncated varint payload")
             b = data[i]
             i += 1
             z |= (b & 0x7F) << shift
             if not (b & 0x80):
                 break
             shift += 7
-        v = (z >> 1) ^ -(z & 1)   # un-zigzag
-        out.append(v)
+        out.append(_unzigzag(z))
     return out
 
 # ---------------------------------------------------------------------------
@@ -79,9 +94,14 @@ def encode_dod(values: list[int]) -> bytes:
 
     w = BitWriter()
     for d in dods:
-        z = (d << 1) ^ (d >> 63) if d < 0 else (d << 1)
+        z = _zigzag(d)
         nbits = max(1, z.bit_length())
-        assert nbits <= 63, f"dod value {d} too large for 6-bit length"
+        # The on-wire width prefix is 6 bits, so 63 is the largest representable
+        # field. A residual at or above 2**63 is a *selection* failure, not a
+        # format crash: raise a typed error and let the pipeline fall back
+        # (see mincore/pipeline.py::_encode_column and the adversarial tests).
+        if nbits > 63:
+            raise ValueError(f"dod residual {d} needs {nbits} bits (max 63)")
         w.write_bits(nbits, 6)
         w.write_bits(z, nbits)
     return w.bytes()
@@ -151,7 +171,9 @@ def encode_gorilla(values: list[float]) -> bytes:
                 w.write_bit(1)
                 meaningful = 64 - leading - trailing
                 w.write_bits(leading, 6)
-                w.write_bits(meaningful, 6)
+                # 64 meaningful bits do not fit in the 6-bit field. xor != 0
+                # here, so a written 0 is unambiguous; decode expands it to 64.
+                w.write_bits(meaningful if meaningful < 64 else 0, 6)
                 w.write_bits(xor >> trailing, meaningful)
                 prev_leading = leading
                 prev_trailing = trailing
@@ -178,11 +200,17 @@ def decode_gorilla(data: bytes, count: int) -> list[float]:
         else:
             if r.read_bit() == 0:
                 meaningful = 64 - prev_leading - prev_trailing
+                if not 0 <= meaningful <= 64:
+                    raise ValueError("corrupt gorilla window (reused)")
                 xor = r.read_bits(meaningful) << prev_trailing
             else:
                 leading = r.read_bits(6)
                 meaningful = r.read_bits(6)
+                if meaningful == 0:      # sentinel for a full 64-bit window
+                    meaningful = 64
                 trailing = 64 - leading - meaningful
+                if not (0 <= trailing <= 64 and 0 <= meaningful <= 64):
+                    raise ValueError("corrupt gorilla window (new)")
                 xor = r.read_bits(meaningful) << trailing
                 prev_leading = leading
                 prev_trailing = trailing
@@ -209,6 +237,8 @@ def encode_dict(values: list[str]) -> bytes:
     # stable order: sort by string so encode is deterministic across runs
     for s in sorted(vocab, key=vocab.get):
         b = s.encode()
+        if len(b) > 0xFFFF:
+            raise ValueError(f"dict symbol is {len(b)} bytes (max 65535)")
         out += struct.pack("<H", len(b))
         out += b
     out += encode_varint(codes)
@@ -216,27 +246,41 @@ def encode_dict(values: list[str]) -> bytes:
 
 
 def decode_dict(data: bytes, count: int) -> list[str]:
-    n = struct.unpack("<I", data[:4])[0]
+    if len(data) < 4:
+        raise ValueError("truncated dict header")
+    n = struct.unpack_from("<I", data, 0)[0]
     pos = 4
     vocab = []
     for _ in range(n):
-        l = struct.unpack("<H", data[pos:pos + 2])[0]
+        if pos + 2 > len(data):
+            raise ValueError("truncated dict vocab length")
+        slen = struct.unpack_from("<H", data, pos)[0]
         pos += 2
-        vocab.append(data[pos:pos + l].decode())
-        pos += l
+        if pos + slen > len(data):
+            raise ValueError("truncated dict vocab string")
+        try:
+            vocab.append(data[pos:pos + slen].decode())
+        except UnicodeDecodeError as exc:
+            raise ValueError("dict vocab is not valid utf-8") from exc
+        pos += slen
     codes = decode_varint(data[pos:], count)
-    return [vocab[c] for c in codes]
+    try:
+        return [vocab[c] for c in codes]
+    except IndexError as exc:
+        raise ValueError("dict code out of range") from exc
 
 def _is_int_col(values) -> bool:
     return all(isinstance(v, int) and not isinstance(v, bool) for v in values[:64])
 
 
 def _is_float_col(values) -> bool:
-    n = len(values[:64])
-    if n == 0:
+    # Gorilla packs IEEE-754 bit patterns and decodes them back as floats.
+    # Ints are deliberately excluded: a 64-bit timestamp cast to a double
+    # silently loses low bits above 2**53. Int columns use dod/varint instead.
+    sample = values[:64]
+    if not sample:
         return True
-    return all(isinstance(v, (int, float)) and not isinstance(v, bool)
-               for v in values[:64])
+    return all(isinstance(v, float) for v in sample)
 
 
 def _is_str_col(values) -> bool:

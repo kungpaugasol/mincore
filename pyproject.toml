@@ -13,13 +13,17 @@ repository = "https://github.com/kungpaugasol/mincore"
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6",
     "pytest>=8",
     "pytest-cov",
     "ruff",
     "mypy",
 ]
 bench = [
+    "brotli",
+    "lz4",
     "pyarrow",
+    "zstandard",
 ]
 
 [tool.pytest.ini_options]

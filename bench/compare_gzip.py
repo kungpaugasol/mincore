@@ -7,10 +7,9 @@ Usage:
 import gzip
 import struct
 import time
-from pathlib import Path
 
 from bench.datasets.load import load_binance_klines
-from mincore.pipeline import encode_ohlcv, decode_ohlcv
+from mincore.pipeline import decode_ohlcv, encode_ohlcv
 
 
 def raw_bytes(rows):

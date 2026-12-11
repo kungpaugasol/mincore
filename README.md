@@ -4,7 +4,7 @@
 
 mincore is a small, dependency-light compressor for time-series rows. It stores every column independently, picks an encoder per column by actually trying them, and writes a self-describing container that decodes by tag. No Arrow, no pandas, no C — just `struct`, hand-rolled bit packing, and a registry.
 
-It compresses a month of 1-minute candles **1.72×** versus the naive binary layout; `gzip -9` gets **2.13×**.
+It compresses a month of 1-minute candles **1.72×** versus the naive binary layout; `gzip -9` gets **2.13×**, `zstd -19` **2.50×**, and `brotli -11` **2.89×**. That gap is the interesting part, so I'm leading with it.
 
 ## The benchmark
 
@@ -20,7 +20,39 @@ Baseline: 6 fields × 8 bytes = 48 B/row = **2,142,720 bytes** of naive little-e
 `gzip` produces a file **~19% smaller** than mincore (mincore is ~24% larger).
 The round trip is lossless: all 44,640 rows, every column, byte-for-byte.
 
-Size is only one axis. The CPU, memory, and decompression picture is next — and it is *not* flattering.
+## vs the general-purpose codecs
+
+`gzip` is not the only yardstick. Same month, same raw bytes, from
+`uv run python -m bench.compare_codecs`:
+
+| codec | size | vs raw | B/row | encode ms | decode ms |
+|---|---:|---:|---:|---:|---:|
+| `lz4` frame | 1,357,842 | 1.58× | 30.4 | **4.9** | **1.0** |
+| **mincore** | 1,243,961 | 1.72× | 27.9 | 668.8 | 555.8\* |
+| `zstd -1` | 1,162,439 | 1.84× | 26.0 | 8.1 | 2.9 |
+| `lz4` frame `-9` | 1,155,617 | 1.85× | 25.9 | 125.1 | 1.1 |
+| `brotli -1` | 1,101,004 | 1.95× | 24.7 | 12.6 | 11.8 |
+| `zstd -3` | 1,032,561 | 2.08× | 23.1 | 15.8 | 2.9 |
+| `gzip -6` | 1,003,901 | 2.13× | 22.5 | 246.1 | 19.5 |
+| `zstd -9` | 941,823 | 2.28× | 21.1 | 54.1 | 2.6 |
+| `brotli -6` | 893,548 | 2.40× | 20.0 | 97.5 | 10.0 |
+| `zstd -19` | 856,752 | **2.50×** | 19.2 | 531.2 | 3.6 |
+| `brotli -11` | 741,393 | **2.89×** | 16.6 | 5205.3 | 9.9 |
+
+\* mincore's decode returns Python column lists; every other decode returns raw
+bytes, so its timing is not the same finish line. Encode is rows → bytes for
+mincore, bytes → bytes for the rest. Sizes are exact; times are medians of 5
+warm runs on this machine.
+
+The honest read: on size mincore beats only `lz4`; `zstd -9` and `brotli -6`
+both beat it at a fraction of the encode cost, and `zstd -9` decodes ~200×
+faster here. mincore's only real win is the per-column transform on regular
+timestamps (0.88 B/value), which the generic codecs cannot see because they are
+handed interleaved rows. The selector study below is what keeps mincore from
+picking an even worse encoder; it does not close the gap to zstd/brotli.
+
+Size is only one axis. The CPU, memory, and decompression picture against gzip
+is next — and it is *not* flattering.
 
 ## mincore vs gzip: CPU, memory, decompression
 
@@ -70,14 +102,15 @@ The delta encoder and the column layout are real wins. Gorilla on prices is the 
 - **Bottom line.** 1.72× vs 2.13× — about 24% larger, and the four float columns are the entire deficit.
 
 **Failure modes / sharp edges**
-- **DoD's 6-bit width prefix caps a residual at <2^63.** `encode_dod` asserts `nbits <= 63`; one wild outlier raises `AssertionError`. Selection guards the *sample*, but the pipeline applies the chosen encoder to the *full* column outside that guard — so a column that looks smooth in its first 10% can still blow up later.
-- **Selection is front-biased.** It samples only `values[:min(10%, 10_000)]`. A column that starts quiet and turns noisy can get the wrong encoder for its tail. Correctness survives (the tag is stored and every encoder round-trips), but size regresses — a silent failure.
-- **Encoder errors are swallowed.** `select_encoder` catches `Exception` and moves on, so a crashing encoder just looks "not chosen." Fine for a prototype; not something to trust blindly.
-- **Fixed field widths.** Names are 1 byte (≤255), dict strings 2 bytes (≤65,535), vocab/column/row counts 4–8 bytes. A long symbol or a wide schema hits `struct.error`.
+- **DoD's 6-bit width prefix caps a residual at <2^63.** `encode_dod` now raises a typed `ValueError` instead of an `AssertionError`, and the pipeline re-encodes that column with `varint` if the full column overflows. Correctness survives; the cost is a size cliff (the adversarial `quiet_then_overflow` column pays varint bytes for the whole column).
+- **Selection is still an estimate.** It reads ~10% of the column as 8 contiguous blocks spread across it. `bench/select_study.py` on 17 columns (12 real + 5 adversarial): prefix sampling matches the full-column optimum 16/17 times and blows up on the overflow tail; block sampling matches 17/17 at the same ~9 ms, versus ~100 ms to encode the whole column. A very localized anomaly *between* blocks can still slip through; the pipeline fallback is the correctness backstop.
+- **Encoder errors are swallowed at selection time.** `select_encoder` catches `Exception` and moves on, so a crashing encoder just looks "not chosen." The full-column encode in `pipeline._encode_column` is where a late failure is recovered by falling back.
+- **Fixed field widths.** Names are 1 byte (≤255), dict strings 2 bytes (≤65,535), vocab/column/row counts 4–8 bytes. These are now checked on write (typed `ValueError`) rather than surfacing as `struct.error`.
+- **Gorilla's full-width window needs a sentinel.** A 64-bit XOR does not fit the 6-bit "meaningful bits" field; a written `0` is decoded as 64. Without it, transitions such as `0.0 → all-ones-NaN` raised `AssertionError`. Covered in `tests/adversarial/test_boundary.py`.
 - **No nulls.** Any `None` breaks the applicability checks and then `varint`; Gorilla preserves NaN *bit patterns*, which is not missing-value support.
 - **Volume scaling is schema-coupled.** `int(round(v*1e8))` lives in `pipeline.py` and silently rounds sources with finer precision.
 - **Throughput is incidental.** Pure Python, bit-at-a-time; ~0.6 s for 44k rows. Fine for a study, not for a stream.
-- **The thinnest tests guard the riskiest parts.** `test_container.py` and `test_select.py` are empty, and the format plus the chooser are exactly where a silent regression would hide.
+- **Tests now guard the riskiest parts.** The suite is larger than the implementation and `make check` enforces it: Hypothesis properties for bit I/O, encoders, container and pipeline; deterministic container/selector tests; and malformed/pathological/boundary cases under `tests/adversarial/`.
 
 ## What this taught me
 
@@ -102,11 +135,11 @@ rows ──► select.py ──► encoders.py ──► container.py ──► 
           keep min)     dict)           payloads)
 ```
 
-- **`bitio.py`** — MSB-first bit reader/writer. The only place raw bit twiddling lives. Documented contract: `flush()` right-pads the last byte with zeros; byte writes auto-align; the reader needs an explicit element count to know when to stop (padding bits are indistinguishable from data).
-- **`encoders.py`** — four pure encoders behind one registry: `varint` (LEB128 + zigzag, universal fallback), `dod` (delta-of-delta, bit-packed), `gorilla` (XOR floats), `dict` (string dictionary + varint codes). Each entry is `(encode, decode, applicability_check)`. No encoder knows about any other encoder or about the container.
-- **`container.py`** — `MINC` magic, version, row count, a column table of `(name, type_tag, enc_tag, payload_len)`, then the payloads. Decode dispatches `enc_tag` through the registry, so the file describes how to read itself.
-- **`select.py`** — samples the front of a column (`min(10%, 10_000)`), runs every applicable encoder, keeps the smallest. A buggy encoder is skipped, not fatal. Ordering is deterministic so tags are reproducible.
-- **`pipeline.py`** — `encode_ohlcv` / `decode_ohlcv` for a fixed OHLCV schema. Volume is scaled ×1e8 to make it integer-valued so delta encoding applies, then divided back on decode. That scale is a documented hack; it belongs in an encoder wrapper eventually.
+- **`bitio.py`** — MSB-first bit reader/writer. The only place raw bit twiddling lives. Documented contract: `flush()` right-pads the last byte with zeros; byte writes auto-align; the reader needs an explicit element count to know when to stop (padding bits are indistinguishable from data). Short byte reads raise `EOFError` instead of silently returning a prefix.
+- **`encoders.py`** — four pure encoders behind one registry: `varint` (LEB128 + zigzag, universal fallback, arbitrary-precision ints), `dod` (delta-of-delta, bit-packed), `gorilla` (XOR floats), `dict` (string dictionary + varint codes). Each entry is `(encode, decode, applicability_check)`. No encoder knows about any other encoder or about the container. Gorilla is only applicable to actual floats, so integer columns can never be silently rounded through a double.
+- **`container.py`** — `MINC` magic, version, row count, a column table of `(name, type_tag, enc_tag, payload_len)`, then the payloads. Decode dispatches `enc_tag` through the registry, so the file describes how to read itself. Every length is validated against the bytes actually present before a payload is read.
+- **`select.py`** — block-samples ~10% of a column (8 contiguous blocks spread across it, `min(10%, 10_000)`), runs every applicable encoder, keeps the smallest. The block size and count are justified by `bench/select_study.py`; the rationale is in the module docstring. A buggy encoder is skipped, not fatal. Ordering is deterministic so tags are reproducible.
+- **`pipeline.py`** — `encode_ohlcv` / `decode_ohlcv` for a fixed OHLCV schema. If the sampled winner cannot encode the full column (e.g. a dod overflow), the column is retried with the next type-compatible encoder and the stored tag matches what was actually written. Volume is scaled ×1e8 to make it integer-valued so delta encoding applies, then divided back on decode. That scale is a documented hack; it belongs in an encoder wrapper eventually.
 
 ## Usage
 
@@ -131,12 +164,14 @@ uv sync --group bench --group dev
 curl -O https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2026-08.zip
 unzip BTCUSDT-1m-2026-08.zip -d bench/datasets/
 
-uv run python -m bench.compare_gzip   # size table above
-uv run python -m bench.compare_ops    # CPU / memory / decode table above
-uv run pytest                         # data-dependent tests skip if CSV absent
+make check                             # ruff + tests > impl LOC + pytest
+uv run python -m bench.compare_gzip    # primary size table
+uv run python -m bench.compare_ops     # CPU / memory / decode vs gzip
+uv run python -m bench.compare_codecs  # gzip / zstd / brotli / lz4 table
+uv run python -m bench.select_study    # selector sample-size study
 ```
 
-Datasets are gitignored; the benchmark needs the CSV present. Sizes are deterministic run to run; wall-clock timings are machine-dependent and, for mincore, pure-Python (see the CPU table above).
+Datasets are gitignored; the benchmarks need the CSVs present. Sizes are deterministic run to run; wall-clock timings are machine-dependent and, for mincore, pure-Python (see the CPU table above). `hypothesis` and the codec bindings are dev/bench dependencies only; `mincore` itself imports nothing outside the standard library.
 
 ## What I'd do next
 
@@ -168,11 +203,13 @@ The scale is the whole game: `×1e2` (the real tick) gives 1.87 B/value; `×1e8`
 
 **4. Two things fell out of the prototype.**
 - **First difference beats second on prices** (1.87 vs 2.17 B/value). Timestamps are arithmetic (constant delta → DoD); prices are a random walk (i.i.d. steps → first delta). Pick the order to match the data, not by habit.
-- **Order of work.** Land `tick_delta` first — biggest, simplest win. Then (Phase 3) entropy-code the residuals: gzip over the varint stream already shaves 1.87 → 1.75. Then (Phase 4) a cheap predictor (prior close, per-symbol tick) ahead of it. In parallel, pay down the warts above: move volume scaling into `int_scaled`, add real container/selector tests, and a `make check` target.
+- **Order of work.** Land `tick_delta` first — biggest, simplest win. Then (Phase 3) entropy-code the residuals: gzip over the varint stream already shaves 1.87 → 1.75. Then (Phase 4) a cheap predictor (prior close, per-symbol tick) ahead of it. In parallel, pay down the remaining warts: move volume scaling into `int_scaled`, add a CLI/streaming API, and keep extending the adversarial corpus (the current suite is property-based plus hand-built malformed/boundary cases).
 
 ## Repo status
 
 - Phase 1 & 2 complete; Phase 3 not started.
 - `pyarrow` is declared but unused — reserved for Parquet dataset loading.
 - No CLI and no streaming API; only `encode_ohlcv` / `decode_ohlcv`.
-- No `make check` target yet; `uv run pytest` is the current gate.
+- `make check` is the gate: `ruff`, the tests-are-larger-than-impl check (`scripts/check_loc.py`), and the full test suite.
+- Tests: Hypothesis property tests for bit I/O, all four encoders, container and pipeline; deterministic unit tests; and `tests/adversarial/` for malformed containers, pathological distributions, and field-width boundaries.
+- Benchmarks: `bench/compare_gzip.py`, `bench/compare_ops.py`, `bench/compare_codecs.py`, `bench/select_study.py`.

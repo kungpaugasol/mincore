@@ -1,6 +1,9 @@
-from mincore.pipeline import encode_ohlcv, decode_ohlcv
+import random
+
 from bench.datasets.load import load_binance_klines
+from mincore.pipeline import decode_ohlcv, encode_ohlcv
 from mincore.select import select_encoder
+
 
 def test_pipeline_roundtrip_small():
     rows = load_binance_klines(
@@ -67,8 +70,6 @@ def test_selector_empty():
     assert se([]) == "varint"
 
 def test_selector_on_non_financial_data():
-    import csv
-    from mincore.select import select_encoder
     # small synthetic set: ints with repeats, strings, floats
     ints_small_range = [random.randint(0, 100) for _ in range(2000)]
     ints_wide_range  = [random.randint(0, 1 << 30) for _ in range(2000)]

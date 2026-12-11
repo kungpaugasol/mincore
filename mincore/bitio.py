@@ -61,6 +61,8 @@ class BitReader:
         self._nbits = 0
 
     def read_bits(self, n: int) -> int:
+        if n < 0:
+            raise ValueError(f"bit width must be >= 0, got {n}")
         while self._nbits < n:
             if self._pos >= len(self._data):
                 raise EOFError("bit stream exhausted")
@@ -81,5 +83,7 @@ class BitReader:
         self._nbits = 0
         self._acc = 0
         out = self._data[self._pos:self._pos + n]
+        if len(out) != n:
+            raise EOFError(f"byte stream exhausted: wanted {n}, got {len(out)}")
         self._pos += n
         return out

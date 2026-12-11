@@ -1,4 +1,6 @@
-import random, csv
+import csv
+import random
+
 random.seed(7)
 with open("bench/datasets/metrics_synthetic.csv", "w", newline="") as f:
     w = csv.writer(f)

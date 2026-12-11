@@ -1,12 +1,13 @@
 import csv
 
+
 def load_binance_klines(path, max_rows=None):
     """
     Returns a list of dicts with keys:
         timestamp, open, high, low, close, volume
     """
     rows = []
-    with open(path, "r", newline="") as f:
+    with open(path, newline="") as f:
         reader = csv.reader(f)
         for i, raw in enumerate(reader):
             if max_rows is not None and i >= max_rows:
